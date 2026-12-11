@@ -9,7 +9,7 @@
 #include <span>
 #include <mdspan>
 
-#include "cscview.h"
+#include "CSCView.h"
 
 namespace AlgeFlow {
 

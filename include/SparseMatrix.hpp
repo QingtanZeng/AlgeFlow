@@ -17,7 +17,7 @@
 #include <concepts>
 #include <functional>
 
-#include "cscview.h"
+#include "CSCView.h"
 #include "DenseMatrix.hpp"
 #include "BLAS.hpp"
 
@@ -55,7 +55,6 @@ public:
         size_t rows_, cols_;          // size of block matrix
         size_t nnz_;                    // nnz
         bool isTrsp_;                // transpose flag
-
         size_t offsetelemap_;           // from offset to offset+nnz in elemap_
     };
     struct EleMap{
@@ -461,7 +460,8 @@ public:
 private:
     mutable std::vector<Triplet> triplets_;
     mutable std::vector<BlkMap> blkmap_;
-    mutable bool isSrt_ = false;
+    mutable bool isSrt_ = false;    // whether triplets_ and CSC is sorted
+    mutable bool is
 
     std::vector<T> values_;
     std::vector<size_t> colPtr_;

@@ -10,6 +10,7 @@ export module AlgeFlow;
 export namespace AlgeFlow {
     // Dense Matrix
     using AlgeFlow::DsMatSttc;
+using AlgeFlow::Eigen2SpMatMtbl;
 
     // Sparse Matrix
     using AlgeFlow::SpMatSttc;

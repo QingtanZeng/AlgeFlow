@@ -17,9 +17,14 @@
 #include <concepts>
 #include <functional>
 
+#include <Eigen/Core>
+#include <Eigen/Dense>
+#include <Eigen/Sparse>
+
 #include "CSCView.h"
 #include "DenseMatrix.hpp"
 #include "BLAS.hpp"
+#include "SpMatSttc.hpp"
 
 namespace AlgeFlow {
 using std::size_t;
@@ -38,54 +43,6 @@ using AlgeFlow::dot;
 using AlgeFlow::nrm2;
 using AlgeFlow::gemvSp;
 using AlgeFlow::gemvTSp;
-
-/* define a static structure sparse matrix from SpMatMttr.setFromTriplets precomputaion in compile-time using CRC*/
-/*Only used in read/write and calculation in runtime, rather than block matrix concatenation */
-template<typename T, size_t Rows, size_t Cols, size_t NNZ, size_t NumBlk>
-class SpMatSttc{
-public:
-    static_assert( Rows>0 && Cols>0, "Dimensions must be >0");
-    static constexpr size_t m_ = Rows;     // Row
-    static constexpr size_t n_ = Cols;     // Column
-    static constexpr size_t nnz_ = NNZ;   // non-zero values
-
-    /*nested datatype*/
-    struct BlkMap{
-        size_t rStrt_, cStrt_;        // starting coordinates in full matrix
-        size_t rows_, cols_;          // size of block matrix
-        size_t nnz_;                    // nnz
-        bool isTrsp_;                // transpose flag
-        size_t offsetelemap_;           // from offset to offset+nnz in elemap_
-    };
-    struct EleMap{
-        size_t idxRLcl_, idxCLcl_;    // local coordinate of elements in block matrix
-        size_t idxCSC_;
-    };
-
-    // view
-    constexpr CSCView<T> view(){
-        return CSCView<T>{
-            m_, n_, nnz_,
-            values_.data(), rowIdx_.data(), colPtr_.data() };
-    }
-    constexpr CSCViewConst<T> view() const {
-        return CSCViewConst<T>{
-            m_, n_, nnz_,
-            values_.data(), rowIdx_.data(), colPtr_.data() };
-    }
-    constexpr void setZero() {
-        values_.fill(static_cast<T>(0));
-    }
-
-
-private:
-    std::array<T, NNZ> values_;             // value data
-    std::array<size_t, NNZ> rowIdx_;      // Raw index
-    std::array<size_t, Cols+1> colPtr_;   // Column index
-
-    std::array<BlkMap, NumBlk> blkmap_;     // block matrix's map
-    std::array<EleMap, NNZ>    elemap_;     // elemap by local CSC index
-};
 
 /*define mutable structure sparse matrix for precomputaion in compile-time using COO */
 /*Only used in block matrix concatenation, rather than read/write and calculation*/
@@ -110,7 +67,7 @@ public:
         size_t rStrt_, cStrt_;        // starting coordinates in full matrix
         size_t rows_, cols_;          // size of block matrix
         size_t nnz_;                 // nnz
-        bool isTrsp_;                // transpose flag
+        bool isTrsp_;                // transpose flag of block matrix
 
         size_t offsetelemap_;           // from offset to offset+nnz in elemap_
         struct EleMap{
@@ -141,12 +98,12 @@ public:
     constexpr size_t rows() const { return m_; }
     constexpr size_t cols() const { return n_; }
     constexpr size_t nonZeros() const { return values_.size(); }
+    constexpr bool isPerm() const { return isPerm_; }
+    constexpr void setPerm(bool perm) noexcept { isPerm_ = perm; }
     const std::vector<T>& values() const { return values_; }
     const std::vector<size_t>& colPtr() const { return colPtr_; }
     const std::vector<size_t>& rowIdx() const { return rowIdx_; }
     const std::vector<BlkMap>& blkmap() const { return blkmap_; }
-    std::span<Triplet> tripletsView() noexcept{ isSrt_ = false; return triplets_;}
-    std::span<Triplet> tripletsView() const noexcept{ return triplets_;}
 
     CSCView<T> view(){
         return CSCView<T>{
@@ -160,14 +117,18 @@ public:
     }
 
     /*Function: Add separate element, only for constant values, no mapping-tracked by BlkMap and EleMap */
-    constexpr void addElem(size_t r, size_t c, T v){
-        if (r>= m_ || c>= n_) throw std::out_of_range("Index out of bounds");
-        triplets_.emplace_back(r, c, v, true);
-        isSrt_ = false;
-    }
+    /* Consistency between Block Map and triples, addElem() is FORBIDDEN */
+    // constexpr void addElem(size_t r, size_t c, T v){
+    //     if (r>= m_ || c>= n_) throw std::out_of_range("Index out of bounds");
+    //     triplets_.emplace_back(r, c, v, true);
+    //     isSrt_ = false;
+    // }
+
     /*Function: Add block matrix through dense or sparse matrix*/
-    void addBlkMtrx(size_t rStrt, size_t cStrt, Mat2DColViewConst<T> mat, 
-                    bool isSp, T epsilon=1e-6){
+    [[nodiscard]] size_t addBlkMtrx(size_t rStrt, size_t cStrt, Mat2DColViewConst<T> mat, 
+                    bool isSp=true, T epsilon=1e-6){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
+
         size_t mRows = mat.extent(0);
         size_t nCols = mat.extent(1);
         if( (rStrt + mRows > m_) || (cStrt + nCols > n_) ){
@@ -200,11 +161,14 @@ public:
         }
         blkmap.nnz_ = idxCSCLcl;
         isSrt_ = false;
+
+        return blkId;
     }
 
-    void addBlkMtrx(size_t rStrt, size_t cStrt, CSCViewConst<T> smat){
-
+    [[nodiscard]] size_t addBlkMtrx(size_t rStrt, size_t cStrt, CSCViewConst<T> smat){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
         assert(smat.is_valid());
+
         size_t mRows = smat.rows;
         size_t nCols = smat.cols;
         size_t nnz = smat.nnz;
@@ -236,12 +200,64 @@ public:
             }
         }
         isSrt_ = false;
+
+        return blkId;
+    }
+
+    [[nodiscard]] std::vector<size_t> addBlkMtrx(size_t rStrt, size_t cStrt, const SpMatMtbl<T>& smat){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
+        assert(!smat.isPerm_ && "Input matrix has been permuted so block map is INVALID!");
+
+        size_t mRows = smat.rows();
+        size_t nCols = smat.cols();
+        if( (rStrt + mRows > m_) || (cStrt + nCols > n_) ){
+            throw std::out_of_range("Block matrix exceeds outer matrix bounds");
+        }
+
+        //vector dilation
+        this->triplets_.reserve(this->triplets_.size() + smat.getSizeTriplets());
+        this->blkmap_.reserve(this->blkmap_.size() + smat.getSizeBlkmap());
+
+        /* append block map */
+        size_t offsetBlkId = this->blkmap_.size();      // append B.blkId at end of A
+        size_t offsetelemap = 0;
+        for(size_t idxBlk=0; idxBlk < offsetBlkId; ++idxBlk){       // calculating total nnz of A' block map
+            offsetelemap += this->blkmap_[idxBlk].nnz_;
+        }
+        //blockid list
+        std::vector<size_t> blkidlist;
+        blkidlist.reserve(smat.getSizeBlkmap());
+        for(const auto& blk: smat.blkmap_){
+            blkidlist.push_back(this->blkmap_.size());
+
+            BlkMap blkCopy = blk;
+            blkCopy.rStrt_ += rStrt;
+            blkCopy.cStrt_ += cStrt;
+            blkCopy.offsetelemap_ = offsetelemap;
+            for(auto& ele : blkCopy.elemap_){
+                ele.idxCSC_ = SIZE_MAX;
+            }
+            offsetelemap += blkCopy.nnz_;
+            this->blkmap_.emplace_back(std::move(blkCopy));
+        }
+
+        /* append triplets */
+        for(const auto& trip: smat.triplets_){
+            const size_t newBlkId = (trip.blkId == SIZE_MAX) ? SIZE_MAX : (trip.blkId + offsetBlkId);
+            this->triplets_.emplace_back(trip.row + rStrt, trip.col + cStrt, trip.value, trip.isHld,
+                    newBlkId, trip.idxCSCLcl);
+        }
+
+        isSrt_ = false;
+
+        return blkidlist;
     }
 
     /* Function: Add block matrix's transposition through dense or sparse matrix */
-    void addBlkMtrxTrsp(size_t rStrt, size_t cStrt, CSCViewConst<T> smat){
-
+    [[nodiscard]] size_t addBlkMtrxTrsp(size_t rStrt, size_t cStrt, CSCViewConst<T> smat){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
         assert(smat.is_valid());
+
         size_t mRows = smat.rows;
         size_t nCols = smat.cols;
         size_t nnz = smat.nnz;
@@ -276,11 +292,68 @@ public:
             }
         }
         isSrt_ = false;
+
+        return blkId;
+    }
+
+    [[nodiscard]] std::vector<size_t> addBlkMtrxTrsp(size_t rStrt, size_t cStrt, const SpMatMtbl<T>& smat){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
+        assert(!smat.isPerm_ && "Input matrix has been permuted so block map is INVALID!");
+
+        size_t mRows = smat.rows();
+        size_t nCols = smat.cols();
+        // ! Transposition
+        if( (rStrt + nCols > m_) || (cStrt + mRows > n_) ){
+            throw std::out_of_range("Block matrix exceeds outer matrix bounds");
+        }
+
+        //vector dilation
+        this->triplets_.reserve(this->triplets_.size() + smat.getSizeTriplets());
+        this->blkmap_.reserve(this->blkmap_.size() + smat.getSizeBlkmap());
+
+        /* append transposed block map */
+        size_t offsetBlkId = this->blkmap_.size();
+        size_t offsetelemap = 0;
+        for(size_t idxBlk=0; idxBlk < offsetBlkId; ++idxBlk){
+            offsetelemap += this->blkmap_[idxBlk].nnz_;
+        }
+        //blockid list
+        std::vector<size_t> blkidlist;
+        blkidlist.reserve(smat.getSizeBlkmap());
+        for(const auto& blk: smat.blkmap_){
+            blkidlist.push_back(this->blkmap_.size());
+
+            BlkMap blkCopy = blk;
+            blkCopy.rStrt_ = rStrt + blk.cStrt_;
+            blkCopy.cStrt_ = cStrt + blk.rStrt_;
+            blkCopy.rows_  = blk.cols_;
+            blkCopy.cols_  = blk.rows_;
+            blkCopy.isTrsp_ = !blk.isTrsp_;
+            blkCopy.offsetelemap_ = offsetelemap;
+            for(auto& ele : blkCopy.elemap_){
+                ele.idxCSC_ = SIZE_MAX;
+            }
+            offsetelemap += blkCopy.nnz_;
+            this->blkmap_.emplace_back(std::move(blkCopy));
+        }
+
+        /* append transposed triplets */
+        for(const auto& trip: smat.triplets_){
+            const size_t newBlkId = (trip.blkId == SIZE_MAX) ? SIZE_MAX : (trip.blkId + offsetBlkId);
+            this->triplets_.emplace_back(rStrt + trip.col, cStrt + trip.row, trip.value, trip.isHld,
+                    newBlkId, trip.idxCSCLcl);
+        }
+
+        isSrt_ = false;
+
+        return blkidlist;
     }
 
     /*Function: Stack block matrix through dense or sparse matrix or SpMatMtbl*/
-    void stack(Mat2DColViewConst<T> mat, 
-                ConcatMode catmode, bool isSp, T epsilon=1e-6){
+    [[nodiscard]] size_t stack(Mat2DColViewConst<T> mat, 
+                ConcatMode catmode, bool isSp=true, T epsilon=1e-6){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
+
         size_t mRows = mat.extent(0);
         size_t nCols = mat.extent(1);
         
@@ -314,10 +387,14 @@ public:
         }
         blkmap.nnz_ = idxCSCLcl ;
         isSrt_ = false;
+
+        return blkId;
     }
 
-    void stack(CSCViewConst<T> smat, ConcatMode catmode){
+    [[nodiscard]] size_t stack(CSCViewConst<T> smat, ConcatMode catmode){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
         assert(smat.is_valid());
+
         size_t mRows = smat.rows;
         size_t nCols = smat.cols;
         size_t nnz = smat.nnz;
@@ -349,39 +426,53 @@ public:
             }
         }
         isSrt_ = false;
+
+        return blkId;
     }
 
-    void stack(SpMatMtbl<T>&& mat, ConcatMode catmode){
+    [[nodiscard]] std::vector<size_t> stack(const SpMatMtbl<T>& mat, ConcatMode catmode){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
+        assert(!mat.isPerm_ && "Input matrix has been permuted so block map is INVALID!");
+
         // move self matrix and determine concated matrix position
         auto [rStrt, cStrt] = ConcatMove(catmode, mat.m_, mat.n_);
         // vector dilation
         this->triplets_.reserve(this->triplets_.size() + mat.getSizeTriplets());
         this->blkmap_.reserve(this->blkmap_.size() + mat.getSizeBlkmap());
 
+        /* append block map */
         size_t offsetBlkId = this->blkmap_.size();      // append B.blkId at end of A
         size_t offsetelemap = 0;
         for(size_t idxBlk=0; idxBlk < offsetBlkId; ++idxBlk){
             offsetelemap += this->blkmap_[idxBlk].nnz_;
         }
-        for(auto& blk: mat.blkmap_){
-            blk.rStrt_ += rStrt ;
-            blk.cStrt_ += cStrt ;
-            blk.offsetelemap_ = offsetelemap;
+        //blockid list
+        std::vector<size_t> blkidlist;
+        blkidlist.reserve(mat.getSizeBlkmap());
+        for(const auto& blk: mat.blkmap_){
+            blkidlist.push_back(this->blkmap_.size());
 
-            this->blkmap_.emplace_back(std::move(blk));
+            BlkMap blkCopy = blk;
+            blkCopy.rStrt_ += rStrt;
+            blkCopy.cStrt_ += cStrt;
+            blkCopy.offsetelemap_ = offsetelemap;
+            for(auto& ele : blkCopy.elemap_){
+                ele.idxCSC_ = SIZE_MAX;
+            }
+            offsetelemap += blkCopy.nnz_;
+            this->blkmap_.emplace_back(std::move(blkCopy));
         }
 
-        // copy/move into self
+        /* append triplets */
         for(const auto& trip: mat.triplets_){
-            this->triplets_.emplace_back(trip.row + rStrt, trip.col + cStrt, std::move(trip.value), trip.isHld,
-                    trip.blkId + offsetBlkId, trip.idxCSCLcl);
+            const size_t newBlkId = (trip.blkId == SIZE_MAX) ? SIZE_MAX : (trip.blkId + offsetBlkId);
+            this->triplets_.emplace_back(trip.row + rStrt, trip.col + cStrt, trip.value, trip.isHld,
+                    newBlkId, trip.idxCSCLcl);
         }
-        // clear input concated matrix
-        // mat.~SpMatMtbl();    //BUG FIX: 坚决避免对右值引用显式调用析构函数，会导致 T free
-        mat.triplets_.clear();
-        mat.blkmap_.clear();
         
         isSrt_ = false;
+
+        return blkidlist;
     }
 
     /*Function: sorted and compressed to CSC*/
@@ -461,7 +552,7 @@ private:
     mutable std::vector<Triplet> triplets_;
     mutable std::vector<BlkMap> blkmap_;
     mutable bool isSrt_ = false;    // whether triplets_ and CSC is sorted
-    mutable bool is
+    mutable bool isPerm_ = false;   // whether matrix's values_ is permutated against original blkid_ and elemap_;
 
     std::vector<T> values_;
     std::vector<size_t> colPtr_;
@@ -512,6 +603,7 @@ private:
         return std::make_pair(rStrt, cStrt);
     }
     void shift(size_t N, DrctShift drct){
+        assert(!this->isPerm_ && "Matrix has been pertmutated so block map is INVALID!");
         if(N==0) return;
         switch (drct) {
             case DrctShift::Rght :
@@ -555,12 +647,50 @@ SpMatMtbl<T> IdentMatMtbl(size_t dims, T eleval = T(1.0)){
     }
     diagColIdx[dims] = dims;
 
-    idmat.addBlkMtrx(0, 0, 
+    [[maybe_unused]] const size_t blkId = idmat.addBlkMtrx(0, 0,
         CSCViewConst<T>{dims, dims, dims, diagVal.data(), diagRowIdx.data(), diagColIdx.data()});
     idmat.setFromTriplets();
 
     return idmat;
 }
+
+/**
+ * @brief Convert a dense Eigen matrix into a compressed AlgeFlow::SpMatMtbl<T>.
+ */
+template<typename T>
+SpMatMtbl<T> Eigen2SpMatMtbl(const Eigen::MatrixXd& dense,
+                              T reference = 1.0, T epsilon = 1e-6) {
+    Eigen::SparseMatrix<T, Eigen::ColMajor, Eigen::Index> sp =
+        dense.sparseView(reference, epsilon);
+    sp.makeCompressed();
+
+    const size_t rows = static_cast<size_t>(sp.rows());
+    const size_t cols = static_cast<size_t>(sp.cols());
+    const size_t nnz = static_cast<size_t>(sp.nonZeros());
+
+    std::vector<size_t> rowIdx(nnz);
+    for (size_t i = 0; i < nnz; ++i) {
+        rowIdx[i] = static_cast<size_t>(sp.innerIndexPtr()[i]);
+    }
+
+    std::vector<size_t> colPtr(cols + 1);
+    for (size_t j = 0; j <= cols; ++j) {
+        colPtr[j] = static_cast<size_t>(sp.outerIndexPtr()[j]);
+    }
+
+    SpMatMtbl<T> mtbl(rows, cols);
+    [[maybe_unused]] const size_t blkId = mtbl.addBlkMtrx(0, 0, CSCViewConst<T>{
+        rows,
+        cols,
+        nnz,
+        sp.valuePtr(),
+        rowIdx.data(),
+        colPtr.data()
+    });
+    mtbl.setFromTriplets();
+    return mtbl;
+}
+
 
 } // namespace AlgeFlow
 

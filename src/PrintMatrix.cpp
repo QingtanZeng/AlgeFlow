@@ -28,6 +28,11 @@ struct StreamFormatGuard {
         os.precision(prec);
     }
 };
+
+std::string formatBlkLabel(const SpMatMtbl<double>::BlkMap& blk, size_t blkId) {
+    const std::string base = blk.name_.empty() ? ("B_" + std::to_string(blkId)) : blk.name_;
+    return blk.isTrsp_ ? (base + "^T") : base;
+}
 } // namespace
 
 // 1. Aligned printing of colPtr, rowIdx, and values
@@ -110,24 +115,32 @@ void print_spmatmtbl_info(const SpMatMtbl<double>& mat, std::ostream& os) {
     os << "=========================================================================================\n";
 
     // 1. High-Level Simplified Block Matrix Summary Table
+    int nameW = 12;
+    for (size_t blkId = 0; blkId < blkmapList.size(); ++blkId) {
+        nameW = std::max(nameW, static_cast<int>(formatBlkLabel(blkmapList[blkId], blkId).size()) + 2);
+    }
+
+    const int summaryDashW = 6 + nameW + 18 + 20 + 15 + 12 + 16;
     os << "\n--- Simplified Block Matrix Summary ---\n";
-    os << " " << std::setw(10) << "Block ID"
+    os << " " << std::setw(4) << "ID"
+       << " | " << std::setw(nameW) << "Block Name"
        << " | " << std::setw(18) << "Origin (Row, Col)"
        << " | " << std::setw(20) << "Placed Size (R x C)"
        << " | " << std::setw(15) << "Non-Zeros (NNZ)"
        << " | " << std::setw(12) << "Transposed" << "\n";
-    os << "-----------------------------------------------------------------------------------------\n";
+    os << std::string(static_cast<size_t>(summaryDashW), '-') << "\n";
 
     for (size_t blkId = 0; blkId < blkmapList.size(); ++blkId) {
         const auto& blk = blkmapList[blkId];
-        std::string blkLbl = "B" + std::to_string(blkId) + (blk.isTrsp_ ? "^T" : "");
+        const std::string blkLbl = formatBlkLabel(blk, blkId);
         std::string posStr = "(" + std::to_string(blk.rStrt_) + ", " + std::to_string(blk.cStrt_) + ")";
         std::string sizeStr = std::to_string(blk.rows_) + " x " + std::to_string(blk.cols_);
         std::string trspStr = blk.isTrsp_
             ? ("yes(" + std::to_string(blk.cols_) + "x" + std::to_string(blk.rows_) + ")")
             : "no";
 
-        os << " " << std::setw(10) << blkLbl
+        os << " " << std::setw(4) << blkId
+           << " | " << std::setw(nameW) << blkLbl
            << " | " << std::setw(18) << posStr
            << " | " << std::setw(20) << sizeStr
            << " | " << std::setw(15) << blk.nnz_
@@ -181,7 +194,7 @@ void print_spmatmtbl_info(const SpMatMtbl<double>& mat, std::ostream& os) {
         const size_t ciEnd = static_cast<size_t>(
             std::lower_bound(colCuts.begin(), colCuts.end(), cEnd) - colCuts.begin());
 
-        const std::string tag = "B" + std::to_string(blkId) + (blk.isTrsp_ ? "^T" : "");
+        const std::string tag = formatBlkLabel(blk, blkId);
         for (size_t ri = riBeg; ri < riEnd; ++ri) {
             for (size_t ci = ciBeg; ci < ciEnd; ++ci) {
                 blockGrid[ri][ci] = (blockGrid[ri][ci] == ".") ? tag : (blockGrid[ri][ci] + "+" + tag);
@@ -196,18 +209,27 @@ void print_spmatmtbl_info(const SpMatMtbl<double>& mat, std::ostream& os) {
         return std::string(1, axis) + "[" + std::to_string(beg) + "~" + std::to_string(endExcl - 1) + "]";
     };
 
-    const int cellW = 12;
-    const int rowLblW = 12;
+    int cellW = 12;
+    int rowLblW = 12;
+    for (size_t ci = 0; ci < nBandCols; ++ci) {
+        cellW = std::max(cellW, static_cast<int>(bandLabel('c', colCuts[ci], colCuts[ci + 1]).size()) + 2);
+    }
+    for (size_t ri = 0; ri < nBandRows; ++ri) {
+        rowLblW = std::max(rowLblW, static_cast<int>(bandLabel('r', rowCuts[ri], rowCuts[ri + 1]).size()) + 2);
+        for (size_t ci = 0; ci < nBandCols; ++ci) {
+            cellW = std::max(cellW, static_cast<int>(blockGrid[ri][ci].size()) + 2);
+        }
+    }
 
     os << "\n--- Simplified 2D Block Matrix Layout View ---\n";
 
-    os << std::string(rowLblW, ' ') << " |";
+    os << std::string(static_cast<size_t>(rowLblW), ' ') << " |";
     for (size_t ci = 0; ci < nBandCols; ++ci) {
         os << std::setw(cellW) << bandLabel('c', colCuts[ci], colCuts[ci + 1]);
     }
-    os << "\n" << std::string(rowLblW, '-') << "-+";
+    os << "\n" << std::string(static_cast<size_t>(rowLblW), '-') << "-+";
     for (size_t ci = 0; ci < nBandCols; ++ci) {
-        os << std::string(cellW, '-');
+        os << std::string(static_cast<size_t>(cellW), '-');
     }
     os << "\n";
 
@@ -234,7 +256,7 @@ void print_blkmap_mapping(const SpMatMtbl<double>& mat, std::ostream& os) {
     os << "\n--- Detailed Local-to-Global Element Mappings ---\n";
     for (size_t blkId = 0; blkId < blkmapList.size(); ++blkId) {
         const auto& blk = blkmapList[blkId];
-        os << "\n[Block #B" << blkId << (blk.isTrsp_ ? "^T" : "") << "]"
+        os << "\n[Block #" << blkId << ": " << formatBlkLabel(blk, blkId) << "]"
            << " Origin: (" << blk.rStrt_ << ", " << blk.cStrt_ << ")"
            << " | Placed Size: " << blk.rows_ << " x " << blk.cols_;
         if (blk.isTrsp_) {

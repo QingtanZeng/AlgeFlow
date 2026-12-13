@@ -514,10 +514,13 @@ public:
         // reset vector
         values_.clear();
         rowIdx_.clear();
-        if (triplets_.empty()) return;
+        colPtr_.assign(n_ + 1, 0);
+        if (triplets_.empty()) {
+            isSrt_ = true;
+            return;
+        }
         values_.reserve(triplets_.size());
         rowIdx_.reserve(triplets_.size());
-        colPtr_.assign(n_+1, 0);
 
         // 2. Traverse and generate CSC by Columns > Row
         size_t curCol = 0;
@@ -574,6 +577,45 @@ public:
         }
         isSrt_ = false;
         if(rebuildCSC) setFromTriplets(epsilon);
+    }
+
+    /* Extract a contiguous row slice [rStart, rStart + rCount) as an independent single-block SpMatMtbl */
+    [[nodiscard]] SpMatMtbl<T> sliceRows(size_t rStart, size_t rCount, std::string_view name = {}) const {
+        assert(!this->isPerm_ && "Matrix has been pertmutated so sliceRows is INVALID!");
+        assert(this->isSrt_ && "Call setFromTriplets() before sliceRows()!");
+        if (rStart + rCount > m_) {
+            throw std::out_of_range("sliceRows range exceeds matrix row bounds");
+        }
+
+        std::vector<T> vals;
+        std::vector<size_t> rowIdx;
+        std::vector<size_t> colPtr(n_ + 1, 0);
+        const size_t rEnd = rStart + rCount;
+
+        for (size_t c = 0; c < n_; ++c) {
+            colPtr[c] = vals.size();
+            for (size_t p = colPtr_[c]; p < colPtr_[c + 1]; ++p) {
+                const size_t r = rowIdx_[p];
+                if (r >= rStart && r < rEnd) {
+                    vals.push_back(values_[p]);
+                    rowIdx.push_back(r - rStart);
+                }
+            }
+        }
+        colPtr[n_] = vals.size();
+
+        SpMatMtbl<T> sub(rCount, n_);
+        static const T dummyVal = T(0);
+        static const size_t dummyIdx = 0;
+        const T* valPtr = vals.empty() ? &dummyVal : vals.data();
+        const size_t* rowPtr = rowIdx.empty() ? &dummyIdx : rowIdx.data();
+
+        [[maybe_unused]] const size_t blkId = sub.addBlkMtrx(
+            0, 0,
+            CSCViewConst<T>{rCount, n_, vals.size(), valPtr, rowPtr, colPtr.data()},
+            name);
+        sub.setFromTriplets();
+        return sub;
     }
 
 private:
